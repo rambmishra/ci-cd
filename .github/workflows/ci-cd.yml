@@ -1,0 +1,148 @@
+name: CI-CD-FullStack
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  frontend-ci:
+    name: Frontend Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: Build frontend
+        env:
+          VITE_API_BASE_URL: ${{ secrets.BE_PUBLIC_API_URL || 'http://localhost:4000' }}
+        run: npm run build
+
+      - name: Create frontend bundle
+        run: tar -czf ../frontend-dist.tar.gz dist
+
+      - name: Upload frontend artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend-dist.tar.gz
+
+  backend-ci:
+    name: Backend Test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install backend dependencies
+        run: npm install
+
+      - name: Run backend tests
+        run: npm test
+
+      - name: Create backend bundle
+        run: tar -czf ../backend.tar.gz .
+
+      - name: Upload backend artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-bundle
+          path: backend.tar.gz
+
+  deploy-frontend:
+    name: Deploy Frontend Server
+    runs-on: ubuntu-latest
+    needs: [frontend-ci]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - name: Download frontend artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+
+      - name: Copy bundle to frontend server
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.FE_HOST }}
+          username: ${{ secrets.FE_USER }}
+          key: ${{ secrets.FE_SSH_KEY }}
+          port: ${{ secrets.FE_PORT }}
+          source: "frontend-dist.tar.gz"
+          target: "/tmp"
+
+      - name: Extract on frontend server
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.FE_HOST }}
+          username: ${{ secrets.FE_USER }}
+          key: ${{ secrets.FE_SSH_KEY }}
+          port: ${{ secrets.FE_PORT }}
+          script: |
+            mkdir -p "${{ secrets.FE_TARGET_DIR }}"
+            tar -xzf /tmp/frontend-dist.tar.gz -C "${{ secrets.FE_TARGET_DIR }}" --strip-components=1
+            if command -v systemctl >/dev/null 2>&1; then
+              sudo systemctl reload nginx || true
+            fi
+
+  deploy-backend:
+    name: Deploy Backend Server
+    runs-on: ubuntu-latest
+    needs: [backend-ci]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - name: Download backend artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: backend-bundle
+
+      - name: Copy backend bundle to backend server
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.BE_HOST }}
+          username: ${{ secrets.BE_USER }}
+          key: ${{ secrets.BE_SSH_KEY }}
+          port: ${{ secrets.BE_PORT }}
+          source: "backend.tar.gz"
+          target: "/tmp"
+
+      - name: Extract and restart backend with PM2
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.BE_HOST }}
+          username: ${{ secrets.BE_USER }}
+          key: ${{ secrets.BE_SSH_KEY }}
+          port: ${{ secrets.BE_PORT }}
+          script: |
+            mkdir -p "${{ secrets.BE_TARGET_DIR }}"
+            tar -xzf /tmp/backend.tar.gz -C "${{ secrets.BE_TARGET_DIR }}"
+            cd "${{ secrets.BE_TARGET_DIR }}"
+            npm install --omit=dev
+            cat > .env << 'EOF'
+            ${{ secrets.BE_ENV_FILE }}
+            EOF
+            if pm2 describe backend-api >/dev/null 2>&1; then
+              pm2 restart backend-api --update-env
+            else
+              pm2 start src/index.js --name backend-api
+            fi
+            pm2 save
